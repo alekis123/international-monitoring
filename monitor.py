@@ -667,7 +667,7 @@ def _call_llm(model, system, user, max_tokens):
               "messages": [{"role": "user", "content": f"{system}\n\n=====\n\n{user}"}]},
         timeout=120)
     if r.status_code == 429:
-        raise RuntimeError("429 rate limit / quota")
+        raise RuntimeError("429 rate limit / quota: " + r.text[:200])
     if r.status_code in (400, 404) and "model" in r.text.lower():
         try:
             names = [m["id"] for m in requests.get(base + "/models", headers=auth, timeout=30).json()["data"]]
@@ -679,29 +679,107 @@ def _call_llm(model, system, user, max_tokens):
     return r.json()["choices"][0]["message"]["content"]
 
 
+AI_STATUS = {"failed_calls": 0, "ok_calls": 0, "last_error": ""}
+
+
+def _error_kind(ex):
+    t = str(ex)
+    if t.startswith("503") or "UNAVAILABLE" in t or "high demand" in t or "overloaded" in t.lower():
+        return "overload"
+    if t.startswith("429") or "RESOURCE_EXHAUSTED" in t or "quota" in t.lower():
+        return "quota"
+    return "other"
+
+
 def ask_json(model, system, user, max_tokens=1500):
+    """Call the AI and parse its JSON answer. Temporary errors are retried with growing pauses; if the
+    model stays busy, the other configured model is tried. Returns None if both fail - the caller then
+    DEFERS the items to the next run instead of guessing."""
     global _ai_down
     if _ai_down:
         return None
-    for attempt in range(3):
-        try:
-            if AI_PAUSE:
-                time.sleep(AI_PAUSE)
-            raw = _call_llm(model, system, user, max_tokens)
-            raw = re.sub(r"```json|```", "", raw).strip()
-            return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-        except Exception as e:
-            print(f"[AI error, attempt {attempt + 1}] {e}")
-            time.sleep(10 * (attempt + 1))
-    _ai_down = True
-    print("[AI] unavailable for the rest of this run; falling back to keyword matching")
-    today = dt.datetime.now(MSK).date().isoformat()
-    if meta_get("ai_down_alert") != today:
-        send("⚠️ <b>ИИ временно недоступен</b> (вероятно, исчерпан дневной лимит запросов).\n"
-             "Мониторинг продолжается в резервном режиме: материалы отбираются по ключевым словам "
-             "и помечаются «❔ НЕ ПРОВЕРЕНО». Это сообщение приходит не чаще раза в день.")
-        meta_set("ai_down_alert", today)
+    models = [model] + [m for m in (SCREEN_MODEL, VERIFY_MODEL) if m != model]
+    for mdl in models:
+        for attempt in range(3):
+            try:
+                if AI_PAUSE:
+                    time.sleep(AI_PAUSE)
+                raw = _call_llm(mdl, system, user, max_tokens)
+                raw = re.sub(r"```json|```", "", raw).strip()
+                AI_STATUS["ok_calls"] += 1
+                return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+            except Exception as ex:
+                kind = _error_kind(ex)
+                AI_STATUS["last_error"] = kind
+                print(f"[AI error, {mdl}, attempt {attempt + 1}, {kind}] {str(ex)[:160]}")
+                if kind == "other" and isinstance(ex, (ValueError, json.JSONDecodeError)):
+                    continue                                  # bad JSON: just ask again
+                time.sleep({"overload": 20, "quota": 30}.get(kind, 10) * (attempt + 1))
+        print(f"[AI] {mdl} unavailable, trying the other model" if mdl != models[-1] else "")
+    AI_STATUS["failed_calls"] += 1
+    if AI_STATUS["failed_calls"] >= 2:
+        _ai_down = True   # stop calling for the rest of this run; the remaining items are deferred
+        print("[AI] unavailable for the rest of this run; remaining items are deferred to the next run")
     return None
+
+
+# --- Items the AI could not check are kept and checked in a later run (nothing is lost) ---
+def defer(items, stage):
+    """stage: 'screen' (headline screening not done) or 'verify' (full check not done)."""
+    queue = json.loads(meta_get("deferred") or "[]")
+    queued = {(q.get("uid"), q.get("stage")) for q in queue}
+    for it in items:
+        it["_deferred"] = True                     # not re-added by the safety net in this run
+        if (it.get("uid"), stage) in queued:
+            continue
+        queued.add((it.get("uid"), stage))
+        d = {k: v for k, v in it.items() if not k.startswith("_") and k not in ("published", "article_date")}
+        d["stage"] = stage
+        d["published_iso"] = it["published"].isoformat() if isinstance(it.get("published"), dt.datetime) else ""
+        d["deferred_at"] = it.get("deferred_at") or time.time()   # the 24-hour limit counts from the first deferral
+        queue.append(d)
+    meta_set("deferred", json.dumps(queue[-400:], ensure_ascii=False))
+    print(f"[AI] deferred {len(items)} items ({stage}) to the next run")
+
+
+def take_deferred():
+    """Deferred items from earlier runs that are still less than a day old."""
+    queue = json.loads(meta_get("deferred") or "[]")
+    meta_set("deferred", "[]")
+    out = {"screen": [], "verify": []}
+    verify_uids = {d.get("uid") for d in queue if d.get("stage") == "verify"}
+    for d in queue:
+        if d.get("stage") == "screen" and d.get("uid") in verify_uids:
+            continue                               # already waiting for the full check
+        if time.time() - d.get("deferred_at", 0) > MAX_AGE_HOURS * 3600:
+            continue
+        d["published"] = from_iso(d.pop("published_iso", "")) if d.get("published_iso") else None
+        out.setdefault(d.pop("stage", "verify"), []).append(d)
+    return out["screen"], out["verify"]
+
+
+def report_ai_health():
+    """Tell the analyst only if the AI has failed for 3 runs in a row (about 1.5 hours), with the real
+    reason; and tell again when it works again. A single busy moment is handled silently."""
+    fails = int(meta_get("ai_fail_runs") or 0)
+    if AI_STATUS["failed_calls"] and not AI_STATUS["ok_calls"]:
+        fails += 1
+    elif AI_STATUS["ok_calls"]:
+        if meta_get("ai_down_notified"):
+            n = len(json.loads(meta_get("deferred") or "[]"))
+            send("✅ <b>ИИ снова работает.</b> Отложенные материалы проверяются"
+                 + (f" (в очереди ещё {n})." if n else "."))
+            meta_set("ai_down_notified", "")
+        fails = 0
+    meta_set("ai_fail_runs", str(fails))
+    if fails >= 3 and not meta_get("ai_down_notified"):
+        reason = {"overload": "серверы Google перегружены (ошибка 503: «high demand»). Лимит запросов не исчерпан",
+                  "quota": "исчерпан лимит запросов Gemini (ошибка 429)"}.get(AI_STATUS["last_error"],
+                                                                              "ошибка при обращении к ИИ")
+        send(f"⚠️ <b>ИИ недоступен уже около полутора часов.</b>\nПричина: {reason}.\n"
+             f"Новости не теряются: они откладываются и будут проверены, как только ИИ снова заработает "
+             f"(в пределах {MAX_AGE_HOURS} часов).")
+        meta_set("ai_down_notified", "1")
 
 
 # Free fallback when the AI is unavailable: text must mention Russia AND a visit/meeting word
@@ -920,7 +998,7 @@ def screen(items):
                           for n, it in enumerate(batch))
         res = ask_json(SCREEN_MODEL, SCREEN_PROMPT, lines, max_tokens=1000)
         if res is None:
-            keep.extend(it for it in batch if keyword_match(it))
+            defer(batch, "screen")
             continue
         for n in res.get("keep", []):
             if isinstance(n, int) and 0 <= n < len(batch):
@@ -2034,12 +2112,17 @@ def run_once():
         meta_set("last_run_ts", str(run_started))
         return
 
+    back_screen, back_verify = take_deferred()
+    if back_screen or back_verify:
+        print(f"[AI] items deferred by earlier runs: {len(back_screen)} to screen, {len(back_verify)} to verify")
+    new_items = back_screen + new_items
     shortlist = screen(new_items)
     print(f"Shortlisted by AI screening: {len(shortlist)}")
+    shortlist = back_verify + shortlist
 
     # SAFETY NET: Russian official + travel/meeting/forum word -> verify even if screening dropped it
     chosen = {id(it) for it in shortlist}
-    net = [it for it in new_items if id(it) not in chosen and safety_net(it)]
+    net = [it for it in new_items if id(it) not in chosen and not it.get("_deferred") and safety_net(it)]
     net.sort(key=lambda it: bool(it.get("keyword_filter")))      # main agencies first
     if len(net) > SAFETY_NET_MAX:
         print(f"[safety net] {len(net)} candidates, verifying the first {SAFETY_NET_MAX}")
@@ -2079,23 +2162,13 @@ def run_once():
         res = ask_json(VERIFY_MODEL, VERIFY_PROMPT, user, max_tokens=3500)
 
         if res is None:
-            # AI unavailable: still alert, clearly marked, so nothing is silently lost
-            for it in batch:
-                if it.get("manual"):
-                    send("❔ Проверить ссылку не удалось: ИИ сейчас недоступен. Пришлите её ещё раз позже.",
-                         reply_to=it.get("reply_to"))
-                    continue
-                if not keyword_match(it):
-                    continue
-                db.execute("INSERT INTO alerts (ts, summary, event_date, url, status, title_ru, source, "
-                           "date_precision, date_label) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (time.time(), it["title"][:300], "не проверено", it["url"], "unverified",
-                            it["title"], it["source"], "none", "не проверено"))
-                db.commit()
-                send(f"❔ <b>НЕ ПРОВЕРЕНО</b> (ИИ недоступен, отбор по ключевым словам; "
-                     f"заголовок на языке оригинала)\n\n"
-                     f"🔗 {link(it['url'], it['title'][:200])} — {e(it['source'])}")
-                sent += 1
+            # AI unavailable: keep these items and check them in the next run (nothing is lost)
+            manual_left = [it for it in batch if it.get("manual")]
+            if manual_left:
+                checks = json.loads(meta_get("manual_checks") or "[]")
+                checks += [{"url": it["url"], "reply_to": it.get("reply_to")} for it in manual_left]
+                meta_set("manual_checks", json.dumps(checks[-20:], ensure_ascii=False))
+            defer([it for it in batch if not it.get("manual")], "verify")
             continue
 
         answered = set()
@@ -2161,6 +2234,7 @@ def run_once():
     # Housekeeping
     db.execute("DELETE FROM seen WHERE ts < ?", (time.time() - 14 * 86400,))
     db.commit()
+    report_ai_health()
     heartbeat(len(collected), broken)
     weekly_digest()
     meta_set("last_run_ts", str(run_started))
