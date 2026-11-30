@@ -781,7 +781,8 @@ language, each as "headline — lead of the text". Return the numbers of every i
   Russian officials anywhere, including "on the sidelines" (на полях) of multilateral events;
 - delegations, intergovernmental commissions (межправкомиссия / межправительственная комиссия,
   co-chairs, working groups), bilateral consultations or dialogues involving Russia.
-Include announcements, plans, and events under way. The headline may not name the country or use
+Include announcements and plans of UPCOMING events (skip reports of events that already happened or
+are already under way). The headline may not name the country or use
 the word "visit" (e.g. "Лавров примет участие в Дохийском форуме" = a trip to Qatar) - read the lead.
 When in doubt, INCLUDE it. Missing a real event is far worse than a false positive.
 Reply with ONLY JSON: {"keep": [numbers]}"""
@@ -801,9 +802,9 @@ conference with no foreign officials, is NOT relevant; write "" rather than "н�
 2. THE OTHER SIDE is a foreign state official/delegation or an international organization.
 3. It is a concrete visit, trip, meeting, talks, consultations, intergovernmental commission,
    forum/summit/conference participation, etc. A Russian official's trip to a forum abroad counts.
-4. TIMING: the event is upcoming, under way now, or took place TODAY (publication day). If the text
-   shows the event took place before today (e.g. "23 ноября прошло заседание" in an article published
-   26 November), it is NOT relevant - even if the article is new.
+4. TIMING: the event has NOT happened yet - it is announced or planned for the future (including later
+   today). Events that already took place or are already under way are NOT relevant, even if the
+   article is new (e.g. "провёл переговоры", "прибыл с визитом", "23 ноября прошло заседание").
 NOT relevant: an article that only COMMENTS on or recalls a meeting that took place earlier (e.g. an
 interview two weeks after talks: "Кушнер назвал Путина великим политиком" about a mid-November meeting);
 statements, interviews, opinions and policy announcements that do not announce a specific visit or meeting (e.g. "Пашинян объявил о прекращении работы пограничников"); business or
@@ -1510,6 +1511,11 @@ def old_precision(row):
 def handle_update(row, r, it, w):
     """An item about an event we already alerted. Decide what changed and reply to the original."""
     ct = r.get("change_type") or "none"
+    today = dt.datetime.now(MSK).date()
+    if row["date_end"] and dt.date.fromisoformat(row["date_end"]) < today:
+        return  # the event is over: no more messages about it
+    if ct == "participants_added" and r.get("tense") in ("past", "present"):
+        return  # names reported after/while the event takes place - not an announcement
     old_prec = old_precision(row)
     old_label = row["date_label"] or row["event_date"] or "не указано"
     # A new date is only trusted if the article states it in words (date_text). Follow-up reports often
@@ -1939,6 +1945,10 @@ def reject_reason(r, it, w):
             pass
     if w["end"] and dt.date.fromisoformat(w["end"]) < today:
         return "event already over"            # also 'mid-November', 'last week' etc.
+    if r.get("tense") in ("past", "present") or r.get("status") == "under_way":
+        return "not an announcement: already happened or under way"
+    if w["start"] and dt.date.fromisoformat(w["start"]) < today:
+        return "event already started"
     if r.get("tense") == "past":
         # something that already happened is only news if it happened TODAY
         if not (w["precision"] == "day" and w["end"] and dt.date.fromisoformat(w["end"]) >= today):
