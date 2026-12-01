@@ -883,7 +883,13 @@ conference with no foreign officials, is NOT relevant; write "" rather than "н�
 4. TIMING: the event has NOT happened yet - it is announced or planned for the future (including later
    today). Events that already took place or are already under way are NOT relevant, even if the
    article is new (e.g. "провёл переговоры", "прибыл с визитом", "23 ноября прошло заседание").
-NOT relevant: an article that only COMMENTS on or recalls a meeting that took place earlier (e.g. an
+NOT relevant - nothing that is not a concrete meeting or visit of officials: proposals and offers
+(e.g. "Россия предложила Украине режим тишины 5 декабря для ремонта ЛЭП ЗАЭС"), ceasefires, technical
+arrangements, approvals of draft agreements and instructions to negotiate them (e.g. "Мишустин одобрил
+проект соглашения с Пакистаном и поручил провести переговоры" - no meeting is announced), signing or
+ratification of documents without a stated meeting, general "the countries are discussing cooperation"
+reports without a concrete upcoming meeting (e.g. "Россия и Оман обсуждают укрепление сотрудничества").
+Also NOT relevant: an article that only COMMENTS on or recalls a meeting that took place earlier (e.g. an
 interview two weeks after talks: "Кушнер назвал Путина великим политиком" about a mid-November meeting);
 statements, interviews, opinions and policy announcements that do not announce a specific visit or meeting (e.g. "Пашинян объявил о прекращении работы пограничников"); business or
 company consultations without a stated visit/meeting of officials (e.g. "Малайзия обсуждает с
@@ -951,6 +957,9 @@ If the text gives an explicit calendar date ("в минувший четверг
 "absolute" DATEREF. "минувший/прошедший/прошлый" = last. Vague phrases ("в эти же дни", "на днях",
 "недавно", "soon") are NOT dates: use {"kind":"unknown"}.
 location: the place of the EVENT as stated in the text (e.g. "Москва, Россия"); empty if not stated.
+
+location: write "" if the text does not say where the meeting takes place (do not guess, do not write
+"не указано").
 
 Return ONLY relevant items (plus every ANALYST CHECK item), as ONLY JSON:
 {"results": [
@@ -2001,6 +2010,28 @@ def supports(r, it):
     return names_ok, date_ok
 
 
+GENERIC_WORDS = re.compile(r"^(представител|делегаци|министерств|министр|правительств|российск|россии|федераци|"
+                           r"мид|роскосмос|росатом|глав|руководств|посольств|сторон|официальн|президент|"
+                           r"премьер|совет|государствен|парламент|комисси)", re.IGNORECASE)
+
+
+def named_person(text):
+    """True if the text names a person ('Алексей Лихачев', 'А. Лихачев'), not just 'представители МИД'."""
+    for a, b in re.findall(r"([А-ЯЁ][а-яё]+|[А-ЯЁ]\.)\s+([А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁ][а-яё]+)?)", text or ""):
+        if not GENERIC_WORDS.match(a) and not GENERIC_WORDS.match(b):
+            return True
+    return False
+
+
+def concrete_event(r, w):
+    """A real announced meeting has at least two of: a date, a place, a named Russian participant,
+    a named foreign participant.
+    'Россия и Оман обсуждают сотрудничество' (no date, no place, 'представители правительства') has none."""
+    score = ((w["precision"] != "none") + filled(r.get("location")) + named_person(r.get("participants_ru"))
+             + named_person(r.get("participants_foreign")))
+    return score >= 2
+
+
 def reject_reason(r, it, w):
     """Deterministic checks on the AI's answer, based on the analyst's rules."""
     topic = ignored_topic(it["title"], r.get("title_ru"), r.get("summary"), r.get("short_ru"),
@@ -2011,6 +2042,8 @@ def reject_reason(r, it, w):
         return "no Russian participant"
     if not country_list(r.get("countries")) or not filled(r.get("participants_foreign")):
         return "no foreign side (domestic event)"
+    if not concrete_event(r, w):
+        return "no concrete meeting (no date/place/named participant)"
     if is_ignored(r.get("countries")):
         return "ignored country"
     today = dt.datetime.now(MSK).date()
