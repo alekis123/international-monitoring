@@ -49,8 +49,26 @@ import sqlite3
 import time
 import urllib.parse
 
+import socket
+import sys
+
 import feedparser
 import requests
+
+socket.setdefaulttimeout(30)   # no network call (incl. inside libraries) may hang for ever
+try:
+    sys.stdout.reconfigure(line_buffering=True)   # show each log line immediately, with its real time
+except Exception:
+    pass
+
+# The whole run must finish well before GitHub's 25-minute limit. Work that doesn't fit is deferred
+# to the next run (nothing is lost), so one slow run can't make the next one slower and slower.
+RUN_BUDGET_MIN = float(os.environ.get("RUN_BUDGET_MIN") or "19")
+RUN_DEADLINE = time.time() + RUN_BUDGET_MIN * 60
+
+
+def time_left():
+    return RUN_DEADLINE - time.time()
 
 try:
     import trafilatura
@@ -329,21 +347,26 @@ def from_gdelt(s):
 # COLLECTORS - each returns a list of {source, title, text, url, uid, published}
 # =============================================================================
 def fetch_gdelt():
-    items = []
+    items, refused = [], 0
     for q in GDELT_QUERIES:
+        if refused >= 2:
+            print("[gdelt] GDELT refuses requests from GitHub's servers right now - skipped for this run")
+            break
         params = {"query": q, "mode": "artlist", "format": "json", "maxrecords": "250",
                   "timespan": f"{WINDOW_HOURS}h", "sort": "datedesc"}
         data = {}
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 r = requests.get("https://api.gdeltproject.org/api/v2/doc/doc",
-                                 params=params, headers=UA, timeout=60)
+                                 params=params, headers=UA, timeout=30)
                 if r.text.strip().startswith("{"):
                     data = r.json()
                     break
-                if "limit requests" in r.text and attempt < 2:
-                    time.sleep(15 * (attempt + 1))   # GDELT is busy (GitHub shares IP addresses)
-                    continue
+                if "limit requests" in r.text:
+                    if attempt == 0:
+                        time.sleep(10)               # GDELT is busy (GitHub shares IP addresses)
+                        continue
+                    refused += 1
                 print(f"[gdelt] no results for query starting '{q[:60]}': {r.text[:120]}")
                 break
             except Exception as e:
@@ -355,7 +378,7 @@ def fetch_gdelt():
                 "title": a.get("title", ""), "text": "", "url": a.get("url", ""),
                 "uid": a.get("url", ""), "published": from_gdelt(a.get("seendate")),
             })
-        time.sleep(8)  # GDELT asks for at most one request every 5 seconds
+        time.sleep(6)  # GDELT asks for at most one request every 5 seconds
     HEALTH["GDELT"] = len(items)
     return items
 
@@ -665,7 +688,7 @@ def _call_llm(model, system, user, max_tokens):
         base + "/chat/completions", headers=auth,
         json={"model": model, "max_tokens": max_tokens, "temperature": 0,
               "messages": [{"role": "user", "content": f"{system}\n\n=====\n\n{user}"}]},
-        timeout=120)
+        timeout=60)
     if r.status_code == 429:
         raise RuntimeError("429 rate limit / quota: " + r.text[:200])
     if r.status_code in (400, 404) and "model" in r.text.lower():
@@ -1015,6 +1038,10 @@ def screen(items):
     keep = []
     for i in range(0, len(items), SCREEN_BATCH):
         batch = items[i:i + SCREEN_BATCH]
+        if time_left() < 240:
+            defer(items[i:], "screen")
+            print("[time] not enough time left - remaining items will be screened in the next run")
+            break
         lines = "\n".join(f"{n}. {it['title'][:200]}" + (f" — {_lead(it)}" if _lead(it) else "")
                           for n, it in enumerate(batch))
         res = ask_json(SCREEN_MODEL, SCREEN_PROMPT, lines, max_tokens=1000)
@@ -1087,7 +1114,7 @@ def article_text(item, limit=4000):
             or item["url"].startswith("https://t.me/"):
         return text[:limit]
     try:
-        page = requests.get(item["url"], headers=UA, timeout=20).text
+        page = requests.get(item["url"], headers=UA, timeout=(5, 15)).text
         item["article_date"] = item.get("article_date") or date_from_page(page)
         extracted = trafilatura.extract(page) or ""
         return (extracted if len(extracted) > len(text) else text)[:limit]
@@ -2223,11 +2250,32 @@ def run_once():
         print(f"[verify] {'CHECK ' if it.get('manual') else ''}{it['title'][:120]} ({it['source']})")
 
     sent = 0
+    # Download the articles 8 at a time (one by one this took most of the run)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _load(it):
+        if "_fulltext" not in it:
+            it["_fulltext"] = article_text(it)
+    t0 = time.time()
+    pool = ThreadPoolExecutor(max_workers=8)
+    futures = [pool.submit(_load, it) for it in shortlist]
+    from concurrent.futures import wait
+    wait(futures, timeout=max(30, min(300, time_left() - 420)))
+    pool.shutdown(wait=False, cancel_futures=True)   # don't wait for a site that hangs
+    print(f"[time] articles downloaded in {time.time() - t0:.0f} s; time left: {time_left() / 60:.1f} min")
+
     for i in range(0, len(shortlist), VERIFY_BATCH):
         batch = shortlist[i:i + VERIFY_BATCH]
-        texts = [article_text(it) for it in batch]
-        for it, t in zip(batch, texts):
-            it["_fulltext"] = t
+        if time_left() < 150:
+            rest = shortlist[i:]
+            defer([it for it in rest if not it.get("manual")], "verify")
+            if any(it.get("manual") for it in rest):
+                checks = json.loads(meta_get("manual_checks") or "[]")
+                checks += [{"url": it["url"], "reply_to": it.get("reply_to")} for it in rest if it.get("manual")]
+                meta_set("manual_checks", json.dumps(checks[-20:], ensure_ascii=False))
+            print(f"[time] not enough time left - {len(rest)} items will be checked in the next run")
+            break
+        texts = [it.get("_fulltext") or article_text(it) for it in batch]
         keep = [i for i, it in enumerate(batch) if it.get("manual") or not is_old_article(it)]
         for i, it in enumerate(batch):
             if i not in keep:
