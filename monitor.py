@@ -883,7 +883,9 @@ conference with no foreign officials, is NOT relevant; write "" rather than "н�
 4. TIMING: the event has NOT happened yet - it is announced or planned for the future (including later
    today). Events that already took place or are already under way are NOT relevant, even if the
    article is new (e.g. "провёл переговоры", "прибыл с визитом", "23 ноября прошло заседание").
-NOT relevant - nothing that is not a concrete meeting or visit of officials: proposals and offers
+NOT relevant - nothing that is not a concrete meeting or visit of officials: agreements reached and
+decisions taken (e.g. "стороны договорились создать совместную рабочую группу по проекту «Сириус»" -
+this reports an outcome, it does not announce a meeting); proposals and offers
 (e.g. "Россия предложила Украине режим тишины 5 декабря для ремонта ЛЭП ЗАЭС"), ceasefires, technical
 arrangements, approvals of draft agreements and instructions to negotiate them (e.g. "Мишустин одобрил
 проект соглашения с Пакистаном и поручил провести переговоры" - no meeting is announced), signing or
@@ -958,6 +960,13 @@ If the text gives an explicit calendar date ("в минувший четверг
 "недавно", "soon") are NOT dates: use {"kind":"unknown"}.
 location: the place of the EVENT as stated in the text (e.g. "Москва, Россия"); empty if not stated.
 
+russia_participates: true only if Russian officials THEMSELVES attend / take part. A meeting ABOUT
+Russia, or AGAINST Russia (e.g. "Европейские министры 4 декабря в Париже обсудят меры против теневого
+флота РФ"), where no Russian official takes part, is false - and such an item is NOT relevant.
+evidence_original: the exact sentence from the article (original language, copied word for word) that
+announces the FUTURE meeting/visit. evidence_ru: its Russian translation. If no sentence announces a
+future meeting or visit (e.g. "стороны договорились создать рабочую группу" is an agreement, not an
+announced meeting), the item is NOT relevant.
 location: write "" if the text does not say where the meeting takes place (do not guess, do not write
 "не указано").
 
@@ -975,6 +984,9 @@ Return ONLY relevant items (plus every ANALYST CHECK item), as ONLY JSON:
   "status": "announced" | "under_way",
   "tense": "future" | "present" | "past",
   "article_date": "",
+  "russia_participates": true | false,
+  "evidence_original": "",
+  "evidence_ru": "",
   "participants_ru": "российские участники",
   "participants_foreign": "иностранные участники",
   "announced_by": "кто сообщил о событии, если это не участник",
@@ -2032,6 +2044,42 @@ def concrete_event(r, w):
     return score >= 2
 
 
+FUTURE_RE = re.compile(
+    r"посетит|посетят|посещени|прибудет|прибудут|приедет|приедут|проведет|проведёт|проведут|состоится|состоятся|"
+    r"пройдет|пройдёт|пройдут|запланирован|намечен|намерен|планиру|встретится|встретятся|примет участие|"
+    r"примут участие|отправится|отправятся|будет находиться|будут находиться|ожидается|ожидают|визит .{0,40}"
+    r"(состоится|пройдет|пройдёт|начнется|начнётся)|"
+    r"will visit|will meet|will hold|will attend|will travel|to visit|scheduled|is set to|plans to|"
+    r"is expected to|will take part|will take place|will arrive|will hold talks", re.IGNORECASE)
+NOT_PARTICIPANT_RE = re.compile(r"объект|упомина|не участ|косвенн|в качестве цели|как цель|против росси|"
+                                r"в отношении росси|subject|target|mentioned", re.IGNORECASE)
+
+
+def _evidence_in_text(quote, text):
+    """Is the AI's quote really from this article? (at least 60% of its words occur in the text)"""
+    words = [w for w in re.findall(r"\w{4,}", (quote or "").lower())]
+    if not words or len(text or "") < 200:
+        return True                       # nothing to compare with
+    low = text.lower()
+    return sum(1 for w in words if w in low) / len(words) >= 0.6
+
+
+def announcement_problem(r, it):
+    """'' if the AI's answer shows a real announcement of a future meeting with Russian participation."""
+    if r.get("russia_participates") is False:
+        return "Russian officials do not take part"
+    if NOT_PARTICIPANT_RE.search(r.get("participants_ru") or ""):
+        return "Russia is only mentioned, not a participant"
+    ev_ru = r.get("evidence_ru") or ""
+    if not ev_ru.strip():
+        return "no sentence announcing a future meeting"
+    if not FUTURE_RE.search(ev_ru) and not FUTURE_RE.search(r.get("evidence_original") or ""):
+        return "the quoted sentence does not announce a future meeting"
+    if not _evidence_in_text(r.get("evidence_original"), f"{it['title']} {it.get('_fulltext') or it.get('text') or ''}"):
+        return "the quoted sentence is not in the article"
+    return ""
+
+
 def reject_reason(r, it, w):
     """Deterministic checks on the AI's answer, based on the analyst's rules."""
     topic = ignored_topic(it["title"], r.get("title_ru"), r.get("summary"), r.get("short_ru"),
@@ -2044,6 +2092,9 @@ def reject_reason(r, it, w):
         return "no foreign side (domestic event)"
     if not concrete_event(r, w):
         return "no concrete meeting (no date/place/named participant)"
+    problem = announcement_problem(r, it)
+    if problem:
+        return problem
     if is_ignored(r.get("countries")):
         return "ignored country"
     today = dt.datetime.now(MSK).date()
