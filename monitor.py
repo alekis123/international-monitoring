@@ -874,155 +874,82 @@ def prefilter_ok(it):
 
 
 SCREEN_PROMPT = """You are a HIGH-RECALL filter for an analyst. You get numbered news items in any
-language, each as "headline — lead of the text". Return the numbers of every item that MIGHT concern:
-- a Russian official travelling abroad for ANY reason: visit, talks, consultations, a forum, summit,
-  conference, session, ministerial meeting, international organization event (UN, BRICS, SCO, CIS,
-  EAEU, CSTO, G20, APEC...), "примет участие", "выступит", "посетит", "будет находиться с визитом";
-- a foreign official coming to Russia (including to forums or conferences in Russia) or meeting
-  Russian officials anywhere, including "on the sidelines" (на полях) of multilateral events;
-- delegations, intergovernmental commissions (межправкомиссия / межправительственная комиссия,
-  co-chairs, working groups), bilateral consultations or dialogues involving Russia.
-Include announcements and plans of UPCOMING events (skip reports of events that already happened or
-are already under way). The headline may not name the country or use
-the word "visit" (e.g. "Лавров примет участие в Дохийском форуме" = a trip to Qatar) - read the lead.
-When in doubt, INCLUDE it. Missing a real event is far worse than a false positive.
+language, each as "headline — lead of the text". Return the numbers of every item that MIGHT announce an
+UPCOMING VISIT:
+- by a Russian official (or officials / an official delegation) to another country, for any purpose
+  (talks, a summit, a forum, an intergovernmental commission...), or
+- by a foreign official (or officials / a delegation) to Russia.
+The headline may not name the country or use the word "visit" (e.g. "Лавров примет участие в
+Дохийском форуме" = a trip to Qatar) - read the lead. When in doubt, INCLUDE it.
 Reply with ONLY JSON: {"keep": [numbers]}"""
 
-VERIFY_PROMPT = """You verify news items for a Russian-speaking analyst who tracks VISITS AND MEETINGS
-OF RUSSIAN STATE OFFICIALS WITH FOREIGN STATE OFFICIALS. You get TODAY's date and several numbered
-ITEMS, each with its publication date and (usually) the full article text. Read the full text.
+VERIFY_PROMPT = """You check news items for an analyst. You get TODAY's date and several numbered ITEMS,
+each with its publication date and (usually) the full article text. Read the full text.
 
-RELEVANT only if ALL of these are true (an event with only Russian participants, e.g. a Russian
-conference with no foreign officials, is NOT relevant; write "" rather than "нет" for an empty field):
-1. RUSSIA IS ONE OF THE SIDES: a named Russian state official or an official Russian state delegation
-   takes part (president, PM, deputy PMs, ministers and deputies, heads of federal agencies and
-   services, Kremlin officials, presidential envoys, Security Council officials, Federal Assembly
-   leaders and official delegations, Bank of Russia, heads of state corporations such as Rosatom
-   acting officially, ambassadors). Talks between two OTHER countries (e.g. Azerbaijan-Armenia) are
-   NOT relevant, even if the article mentions Russia.
-2. THE OTHER SIDE is a foreign state official/delegation or an international organization.
-3. It is a concrete visit, trip, meeting, talks, consultations, intergovernmental commission,
-   forum/summit/conference participation, etc. A Russian official's trip to a forum abroad counts.
-4. TIMING: the event has NOT happened yet - it is announced or planned for the future (including later
-   today). Events that already took place or are already under way are NOT relevant, even if the
-   article is new (e.g. "провёл переговоры", "прибыл с визитом", "23 ноября прошло заседание").
-NOT relevant - nothing that is not a concrete meeting or visit of officials: agreements reached and
-decisions taken (e.g. "стороны договорились создать совместную рабочую группу по проекту «Сириус»" -
-this reports an outcome, it does not announce a meeting); proposals and offers
-(e.g. "Россия предложила Украине режим тишины 5 декабря для ремонта ЛЭП ЗАЭС"), ceasefires, technical
-arrangements, approvals of draft agreements and instructions to negotiate them (e.g. "Мишустин одобрил
-проект соглашения с Пакистаном и поручил провести переговоры" - no meeting is announced), signing or
-ratification of documents without a stated meeting, general "the countries are discussing cooperation"
-reports without a concrete upcoming meeting (e.g. "Россия и Оман обсуждают укрепление сотрудничества").
-Also NOT relevant: an article that only COMMENTS on or recalls a meeting that took place earlier (e.g. an
-interview two weeks after talks: "Кушнер назвал Путина великим политиком" about a mid-November meeting);
-statements, interviews, opinions and policy announcements that do not announce a specific visit or meeting (e.g. "Пашинян объявил о прекращении работы пограничников"); business or
-company consultations without a stated visit/meeting of officials (e.g. "Малайзия обсуждает с
-Росатомом меморандум"); culture, singers, artists, art groups, schoolchildren, students, youth groups,
-sports, NGOs and charities (e.g. Red Cross); regional/governor-level contacts; battlefield news;
-speculation; the CSTO (ОДКБ) and military-technical cooperation (arms trade, defence industry, military
-equipment, Rosoboronexport, ФСВТС), plus any topic in the analyst's IGNORED TOPICS list.
+An item is RELEVANT only if ALL six rules hold:
+1. It ANNOUNCES an UPCOMING VISIT, either by a Russian official (or officials / an official
+   delegation) to another country, or by a foreign official (or officials / a delegation) to Russia.
+2. Russia is present: Russian officials themselves take part. Events between other countries, or events
+   ABOUT Russia without Russian officials, are not relevant.
+3. Forum, exhibition, conference, fair or similar announcements are relevant only if there is a reason
+   to believe an official will be present (an official is named, or an official delegation is said to
+   attend). The event merely taking place is not enough.
+4. The visit has not taken place yet (it is not over and has not started).
+5. The announcement was made in the past 24 hours (the article is new; it is not an old article).
+6. No doubles: if the item is about an event already in RECENT ALERTS, set duplicate_of (see below).
 
-PARTICIPANTS: list only people who TAKE PART in the event, with names and positions if the text
-gives them. Someone who merely announced or commented on the event (e.g. a spokesman, or an envoy
-who "said a delegation may come") is NOT a participant - put them in announced_by instead.
-participants_ru: the Russian participants (name + position, as precisely as the text allows, e.g.
-"Александр Венедиктов, заместитель секретаря Совета Безопасности РФ"). Must not be empty for a
-relevant item - if no Russian participant is identifiable, the item is not relevant.
-participants_foreign: the foreign participants (name + position, or the position only).
-
-You also get RECENT ALERTS already sent (with date, participants and status). If an item is about the
-SAME event as one of them, set duplicate_of to that alert id and set change_type:
+DUPLICATES: if an item is about the SAME visit as one of the RECENT ALERTS (the same official(s) and
+country within a few days count as the same visit, however described), set duplicate_of to that alert
+id and set change_type:
   "date_confirmed"     - the alert had no exact date (or only a week/month) and this item gives the day;
   "date_changed"       - the alert had an exact date and this item clearly gives a DIFFERENT date;
-  "postponed"          - the item says the event is postponed (with or without a new date);
-  "cancelled"          - the item says the event is cancelled / will not take place;
-  "participants_added" - the item NAMES participants who were not known in the alert (e.g. the alert
-                         said "делегация Минфина", now we learn the deputy minister's name). Put ONLY the
-                         newly named people in new_info;
-  "none"               - anything else: details of the agenda, results or atmosphere of the talks,
-                         ceremonies, site visits, quotes, or a repeat of the same facts. These are NOT
-                         worth a message.
-Do not invent contradictions: "the invitation stands" and "I don't know if he accepted" are compatible.
-Items about postponement or cancellation of an event NOT in recent alerts are relevant too.
-If several items in this batch describe the same event, return it ONCE (most informative item).
-SAME EVENT: the same Russian official with the same country within a few days is ONE event, however
-it is described (arrival, talks, a round table, a visit to a site, the official's departure). Reports
-published the next day about such a visit are duplicates, not new events.
-
-If ANALYST FEEDBACK is provided, follow it.
+  "postponed"          - the visit is postponed (with or without a new date);
+  "cancelled"          - the visit is cancelled;
+  "participants_added" - the item NAMES participants who were not known in the alert (only the new
+                         names go into new_info);
+  "none"               - anything else.
+If several items in this batch describe the same visit, return it ONCE (most informative item).
 
 Items marked "ANALYST CHECK" were sent by the analyst for a manual check: ALWAYS return them, with
 "relevant": true or false and "reason_ru" (one sentence in Russian explaining the decision).
 
-LANGUAGE: everything you write IN RUSSIAN (standard Russian spelling of names and countries).
-title_ru = the item's headline translated into natural Russian (if already Russian, copy it as is).
-short_ru = a very short Russian label, max 8 words, e.g. "визит главы МИД Вьетнама в Москву".
-countries = list of the OTHER countries / organizations, WITHOUT Russia, e.g. ["Китай"] or ["МАГАТЭ"].
-
-DATES - the date of the EVENT, never the publication date. If the text does not say when the event
-happens, use {"kind":"unknown"} and leave date_text empty. date_text must be words quoted from the
-article, never a date you made up. Do NOT calculate calendar dates for weekdays or relative words;
-describe what the text says with these DATEREF objects (the program computes the date):
-  {"kind":"absolute","day":24,"month":11,"year":2026}   (year null if the text gives none)
-  {"kind":"weekday","weekday":"tuesday","modifier":"none"}
-       modifier: "this" (this week / в этот вторник), "next" (next week's / в следующий вторник),
-                 "last" (last week's), or "none" (just "on Tuesday" / "во вторник")
-  {"kind":"relative","days":1}   (today 0, tomorrow 1, day after tomorrow 2, yesterday -1)
-  {"kind":"week","modifier":"this"|"next"}   ("this week", "next week")
+FIELDS (write everything IN RUSSIAN, standard Russian spelling):
+- title_ru: the headline in Russian (copy if already Russian); short_ru: max 8 words, e.g. "визит главы
+  МИД Вьетнама в Москву"; summary: one or two sentences.
+- participants_ru / participants_foreign: the people who take part (name + position if given); ""
+  if none. announced_by: who announced it, if that person is not a participant.
+- countries: list of the other countries (without Russia), e.g. ["Китай"].
+- direction: "outbound" (Russian official(s) go abroad) or "inbound" (foreign official(s) come to Russia).
+- location: where the visit takes place; "" if not stated.
+- russia_participates: true/false (rule 2). event_type: "visit" | "talks" | "forum" | "exhibition" |
+  "conference" | "other"; officials_expected: true/false (rule 3).
+- evidence_original: the exact sentence from the article (original language, word for word) that
+  announces the upcoming visit; evidence_ru: its Russian translation.
+- article_date: YYYY-MM-DD if the text shows when the article was written, else "".
+- tense: "future" (upcoming), "present" (under way) or "past" (already happened).
+- DATES of the visit (never the publication date). date_text = the words from the article; "" and
+  {"kind":"unknown"} if the text does not say when. Describe, do not calculate:
+  {"kind":"absolute","day":24,"month":11,"year":2026}  (year null if not given)
+  {"kind":"weekday","weekday":"tuesday","modifier":"this"|"next"|"last"|"none"}
+  {"kind":"relative","days":1}  (today 0, tomorrow 1, day after tomorrow 2)
+  {"kind":"week","modifier":"this"|"next"}
   {"kind":"month","month":12,"year":null,"part":"early"|"mid"|"late"|"whole"}
   {"kind":"unknown"}
-tense: "future" if the event is upcoming, "present" if happening now/today, "past" if it already
-took place (fully or partly).
-article_date: if the text shows when the ARTICLE was written (a dateline, "published on...", or a year
-in the text that dates it, e.g. a 2019 article), give it as YYYY-MM-DD; otherwise leave it empty.
-The "Published" date you are given can be wrong for re-published old articles - trust the text.
-Weekday words ("Friday", "в пятницу") refer to the article's own week, which may be years ago.
-If the text gives an explicit calendar date ("в минувший четверг, 26 ноября"), use THAT date as an
-"absolute" DATEREF. "минувший/прошедший/прошлый" = last. Vague phrases ("в эти же дни", "на днях",
-"недавно", "soon") are NOT dates: use {"kind":"unknown"}.
-location: the place of the EVENT as stated in the text (e.g. "Москва, Россия"); empty if not stated.
-
-russia_participates: true only if Russian officials THEMSELVES attend / take part. A meeting ABOUT
-Russia, or AGAINST Russia (e.g. "Европейские министры 4 декабря в Париже обсудят меры против теневого
-флота РФ"), where no Russian official takes part, is false - and such an item is NOT relevant.
-evidence_original: the exact sentence from the article (original language, copied word for word) that
-announces the FUTURE meeting/visit. evidence_ru: its Russian translation. If no sentence announces a
-future meeting or visit (e.g. "стороны договорились создать рабочую группу" is an agreement, not an
-announced meeting), the item is NOT relevant.
-location: write "" if the text does not say where the meeting takes place (do not guess, do not write
-"не указано").
+  Vague phrases ("на днях", "в ближайшее время", "soon") are {"kind":"unknown"}.
 
 Return ONLY relevant items (plus every ANALYST CHECK item), as ONLY JSON:
 {"results": [
- {"n": item number,
-  "relevant": true | false,
-  "reason_ru": "",
-  "confidence": "high" | "medium",
+ {"n": item number, "relevant": true | false, "reason_ru": "", "confidence": "high" | "medium",
   "duplicate_of": alert id number or null,
   "change_type": "none" | "date_confirmed" | "date_changed" | "postponed" | "cancelled" | "participants_added",
-  "new_info": "",
-  "title_ru": "заголовок на русском",
-  "short_ru": "короткая метка",
-  "status": "announced" | "under_way",
-  "tense": "future" | "present" | "past",
-  "article_date": "",
-  "russia_participates": true | false,
-  "evidence_original": "",
-  "evidence_ru": "",
-  "participants_ru": "российские участники",
-  "participants_foreign": "иностранные участники",
-  "announced_by": "кто сообщил о событии, если это не участник",
-  "countries": ["страна или организация"],
-  "direction": "outbound" | "inbound" | "elsewhere",
-  "location": "город, страна",
-  "date_text": "",
-  "date_start": DATEREF,
-  "date_end": DATEREF or null,
-  "summary": "одно-два предложения на русском"}
+  "new_info": "", "title_ru": "", "short_ru": "", "summary": "",
+  "status": "announced", "tense": "future" | "present" | "past", "article_date": "",
+  "russia_participates": true | false, "event_type": "", "officials_expected": true | false,
+  "evidence_original": "", "evidence_ru": "",
+  "participants_ru": "", "participants_foreign": "", "announced_by": "",
+  "countries": [""], "direction": "outbound" | "inbound", "location": "",
+  "date_text": "", "date_start": DATEREF, "date_end": DATEREF or null}
 ]}
-direction: outbound = Russian officials travel abroad; inbound = foreign officials come to Russia;
-elsewhere = meeting in a third country or online.
 If none are relevant: {"results": []}"""
 
 
@@ -2108,48 +2035,39 @@ def announcement_problem(r, it):
 
 
 def reject_reason(r, it, w):
-    """Deterministic checks on the AI's answer, based on the analyst's rules."""
-    topic = ignored_topic(it["title"], r.get("title_ru"), r.get("summary"), r.get("short_ru"),
-                          " ".join(country_list(r.get("countries"))), r.get("participants_foreign"))
-    if topic:
-        return f"ignored topic: {topic}"
-    if not filled(r.get("participants_ru")):
-        return "no Russian participant"
-    if not country_list(r.get("countries")) or not filled(r.get("participants_foreign")):
-        return "no foreign side (domestic event)"
-    if not concrete_event(r, w):
-        return "no concrete meeting (no date/place/named participant)"
-    problem = announcement_problem(r, it)
-    if problem:
-        return problem
-    if is_ignored(r.get("countries")):
-        return "ignored country"
+    """The analyst's six rules, checked by code on top of the AI's answer (for new alerts).
+    Rule 6 (no doubles) is handled separately: AI duplicate_of + find_same_event()."""
     today = dt.datetime.now(MSK).date()
-    ad = r.get("article_date") or ""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ad.strip()):
+    # Rule 5: announced in the past 24 hours (old articles re-published by aggregators are dropped)
+    ad = (r.get("article_date") or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ad):
         try:
-            if (today - dt.date.fromisoformat(ad.strip())).days > 1:
-                return f"old article ({ad})"
+            if (today - dt.date.fromisoformat(ad)).days > 1:
+                return f"rule 5: old article ({ad})"
         except ValueError:
             pass
-    if w["end"] and dt.date.fromisoformat(w["end"]) < today:
-        return "event already over"            # also 'mid-November', 'last week' etc.
+    # Rule 2: Russia is present
+    if r.get("russia_participates") is False or not filled(r.get("participants_ru")) \
+            or NOT_PARTICIPANT_RE.search(r.get("participants_ru") or ""):
+        return "rule 2: no Russian participation"
+    # Rule 1: a visit by Russian officials abroad, or by foreign officials to Russia
+    if r.get("direction") not in ("outbound", "inbound") or not country_list(r.get("countries")):
+        return "rule 1: not a visit abroad / to Russia"
+    ev = f"{r.get('evidence_ru') or ''} {r.get('evidence_original') or ''}"
+    if not FUTURE_RE.search(ev):
+        return "rule 1: no sentence announcing an upcoming visit"
+    if not _evidence_in_text(r.get("evidence_original"), f"{it['title']} {it.get('_fulltext') or it.get('text') or ''}"):
+        return "rule 1: the quoted announcement is not in the article"
+    # Rule 3: forums/exhibitions only if an official is expected
+    if (r.get("event_type") or "") in ("forum", "exhibition", "conference") and r.get("officials_expected") is not True:
+        return "rule 3: forum/exhibition without expected officials"
+    # Rule 4: not taken place yet
     if r.get("tense") in ("past", "present") or r.get("status") == "under_way":
-        return "not an announcement: already happened or under way"
+        return "rule 4: already happened or under way"
+    if w["end"] and dt.date.fromisoformat(w["end"]) < today:
+        return "rule 4: date already passed"
     if w["start"] and dt.date.fromisoformat(w["start"]) < today:
-        return "event already started"
-    if r.get("tense") == "past":
-        # something that already happened is only news if it happened TODAY
-        if not (w["precision"] == "day" and w["end"] and dt.date.fromisoformat(w["end"]) >= today):
-            return "past event, not today"
-    if r.get("tense") in ("past", "present") and pub_date_msk(it) < today - dt.timedelta(days=1):
-        return "report is not from today"
-    if r.get("tense") in ("past", "present") and not TODAY_WORD_RE.search(r.get("date_text") or ""):
-        # The text names calendar dates, none of them today, and the latest is in the past:
-        # e.g. "состоялась в минувший четверг, 26 ноября" in an article published on the 27th.
-        dates = explicit_dates(it.get("_fulltext") or it.get("text") or "", today)
-        if dates and today not in dates and max(dates) < today:
-            return f"text dates the event to {max(dates).isoformat()}"
+        return "rule 4: already started"
     return ""
 
 
@@ -2204,9 +2122,6 @@ def run_once():
             too_old += 1
             continue
         if it.get("keyword_filter") and not prefilter_ok(it):
-            prefiltered += 1
-            continue
-        if ignored_topic(it["title"]):
             prefiltered += 1
             continue
         new_items.append(it)
@@ -2285,7 +2200,6 @@ def run_once():
             continue
         today_msk = dt.datetime.now(MSK).date()
         user = (f"TODAY: {today_msk.isoformat()} ({WD_RU[today_msk.weekday()]})\n\n"
-                + (f"IGNORED TOPICS (not relevant): {', '.join(IGNORED_TOPIC_TERMS)}\n\n" if IGNORED_TOPIC_TERMS else "")
                 + feedback_block() + f"RECENT ALERTS:\n{recent_alerts_block()}\n\n" + "\n\n".join(
             f"ITEM {n}{' (ANALYST CHECK)' if it.get('manual') else ''}\nSource: {it['source']}\nPublished: "
             f"{pub_date_msk(it).isoformat()} ({WD_RU[pub_date_msk(it).weekday()]})\n"
@@ -2313,7 +2227,12 @@ def run_once():
             if r.get("relevant") is not False and not it.get("manual"):
                 names_ok, date_ok = supports(r, it)
                 if not (names_ok and date_ok):
-                    alt = next((x for x in batch if x is not it and all(supports(r, x))), None)
+                    def _strong(x):
+                        txt = f"{x['title']} {x.get('_fulltext') or x.get('text') or ''}"
+                        words = re.findall(r"\w{4,}", (r.get("evidence_original") or "").lower())
+                        return (len(txt) >= 200 and words and
+                                sum(1 for wd in words if wd in txt.lower()) / len(words) >= 0.6)
+                    alt = next((x for x in batch if x is not it and _strong(x) and all(supports(r, x))), None)
                     if alt:
                         print(f"[verify] answer matched another article, switching source: {alt['title'][:80]}")
                         it = alt
@@ -2347,7 +2266,7 @@ def run_once():
                 if why:
                     print(f"[verify] dropped by rule ({why}): {it['title'][:100]}")
                     continue
-            print(f"[verify] RELEVANT{' (already alerted #' + str(dup) + ')' if row else ''}: {it['title'][:100]}")
+            print(f"[verify] RELEVANT{' (already alerted #' + str(row['id']) + ')' if row else ''}: {it['title'][:100]}")
             if row:
                 handle_update(row, r, it, w)
                 if it.get("manual"):
