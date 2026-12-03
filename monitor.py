@@ -202,28 +202,12 @@ MEDIA_FEEDS = {
 PAGE_SOURCES = [
     {"name": "Совет Безопасности РФ (сайт)", "url": "http://www.scrf.gov.ru/news/allnews/",
      "link": r"/news/allnews/\d+/?$", "filter": False},
-    {"name": "РФПИ (сайт)", "url": "https://rdif.ru/", "link": r"fullNews/\d+", "filter": False},
     # Full list of the day's news (the RSS feed only holds the last ~25 items)
     {"name": "Интерфакс — все новости за день", "url": "https://www.interfax.ru/news/{Y}/{m}/{d}",
      "link": r"interfax\.ru/(russia|world|business|moscow|culture|digital)/\d+$", "filter": False},
-    # Parliament
-    {"name": "Государственная Дума (сайт)", "url": "https://duma.gov.ru/news/"},
-    {"name": "Совет Федерации (сайт)", "url": "https://council.gov.ru/"},
-    # Ministries
-    {"name": "Минэкономразвития России (сайт)", "url": "https://economy.gov.ru/"},
-    {"name": "Минпромторг России (сайт)", "url": "https://minpromtorg.gov.ru/"},
-    {"name": "Минкультуры России (сайт)", "url": "https://culture.gov.ru/"},
     {"name": "Минобрнауки России (сайт)", "url": "https://minobrnauki.gov.ru/"},
-    {"name": "Минприроды России (сайт)", "url": "https://www.mnr.gov.ru/"},
     {"name": "Минпросвещения России (сайт)", "url": "https://edu.gov.ru/"},
-    {"name": "Минвостокразвития России (сайт)", "url": "https://minvr.gov.ru/"},
-    {"name": "Минсельхоз России (сайт)", "url": "https://mcx.gov.ru/"},
-    {"name": "Минстрой России (сайт)", "url": "https://minstroyrf.gov.ru/"},
-    {"name": "Минтранс России (сайт)", "url": "https://mintrans.gov.ru/press-center/news"},
     {"name": "Минтруд России (сайт)", "url": "https://mintrud.gov.ru/"},
-    {"name": "Минфин России (сайт)", "url": "https://minfin.gov.ru/"},
-    {"name": "Минцифры России (сайт)", "url": "https://digital.gov.ru/"},
-    {"name": "Минэнерго России (сайт)", "url": "https://minenergo.gov.ru/"},
 ]
 # Generic rule for news-article links (used when a source has no "link" and no RSS feed)
 NEWS_LINK_RE = r"/(news|novost|press|presscenter|press-center|events|media|activity)\S*\d"
@@ -388,7 +372,7 @@ def fetch_gnews():
     for hl, gl, ceid, q in GNEWS:
         url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
             {"q": f"{q} when:{WINDOW_HOURS}h", "hl": hl, "gl": gl, "ceid": ceid})
-        feed = feedparser.parse(url, request_headers=UA)
+        feed = parse_feed(url)
         for e in feed.entries:
             src = (e.get("source") or {}).get("title", "")
             items.append({
@@ -402,11 +386,29 @@ def fetch_gnews():
     return items
 
 
+class _EmptyFeed:
+    entries = []
+
+
+def parse_feed(url):
+    """Download an RSS feed with a time limit and parse it. A slow or blocked feed returns an empty
+    result instead of an error, so one bad feed can never stop the others."""
+    try:
+        r = requests.get(url, headers=UA, timeout=(10, 20))
+        return feedparser.parse(r.content)
+    except Exception as ex:
+        print(f"[feed] {url[:70]}: {type(ex).__name__}")
+        return _EmptyFeed()
+
+
 def fetch_feeds():
+    from concurrent.futures import ThreadPoolExecutor
+    sources = list(FEEDS.items()) + list(MEDIA_FEEDS.items())
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        feeds = list(pool.map(lambda nu: parse_feed(nu[1]), sources))
     items = []
-    for name, url in list(FEEDS.items()) + list(MEDIA_FEEDS.items()):
+    for (name, url), feed in zip(sources, feeds):
         flt = name in MEDIA_FEEDS
-        feed = feedparser.parse(url, request_headers=UA)
         HEALTH[name] = len(feed.entries)
         if not feed.entries:
             print(f"[feed] {name}: no entries (blocked or URL changed?)")
@@ -475,7 +477,7 @@ def _read_page(src):
             if not src.get("link"):
                 for tag in soup.find_all("link", href=True):
                     if re.search(r"rss|atom", str(tag.get("type", "")), re.I):
-                        feed = feedparser.parse(urllib.parse.urljoin(src["url"], tag["href"]), request_headers=UA)
+                        feed = parse_feed(urllib.parse.urljoin(src["url"], tag["href"]))
                         for e_ in feed.entries:
                             items.append(dict(base, title=e_.get("title", ""),
                                               text=re.sub("<[^>]+>", " ", e_.get("summary", "")),
@@ -2091,7 +2093,8 @@ def run_once():
         redeliver_undelivered()
 
     collected = []
-    for fn in (fetch_feeds, fetch_pages, fetch_telegram_web, fetch_telegram_channels, fetch_x, fetch_gnews, fetch_gdelt):
+    # GDELT (fetch_gdelt) is not used: it refuses requests from GitHub's shared servers
+    for fn in (fetch_feeds, fetch_pages, fetch_telegram_web, fetch_telegram_channels, fetch_x, fetch_gnews):
         try:
             got = fn()
             print(f"{fn.__name__}: {len(got)} items")
