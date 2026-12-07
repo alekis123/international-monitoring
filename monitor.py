@@ -272,7 +272,8 @@ _ALERT_COLS = {"msg_id": "INTEGER", "countries": "TEXT", "officials": "TEXT", "d
                "location": "TEXT", "date_start": "TEXT", "date_end": "TEXT", "date_precision": "TEXT",
                "date_label": "TEXT", "date_text": "TEXT", "status": "TEXT", "title_ru": "TEXT",
                "short_ru": "TEXT", "source": "TEXT", "updates": "TEXT", "vote": "TEXT",
-               "participants_ru": "TEXT", "participants_foreign": "TEXT"}
+               "participants_ru": "TEXT", "participants_foreign": "TEXT", "primary_source": "TEXT",
+               "hidden": "INTEGER", "sent_updates": "TEXT"}
 _existing = {r[1] for r in db.execute("PRAGMA table_info(alerts)").fetchall()}
 for _c, _t in _ALERT_COLS.items():
     if _c not in _existing:
@@ -891,6 +892,11 @@ each with its publication date and (usually) the full article text. Read the ful
 An item is RELEVANT only if ALL six rules hold:
 1. It ANNOUNCES an UPCOMING VISIT, either by a Russian official (or officials / an official
    delegation) to another country, or by a foreign official (or officials / a delegation) to Russia.
+   OFFICIALS = people holding state positions (heads of state and government, ministers and deputies,
+   heads of state bodies and agencies, parliamentarians, diplomats, governors) and official state
+   delegations. NOT officials: artists, ensembles, orchestras, theatres, singers, musicians (e.g. the
+   Alexandrov Ensemble touring Ankara), athletes and teams, students, journalists, businesspeople,
+   family members of officials.
 2. Russia is present: Russian officials themselves take part. Events between other countries, or events
    ABOUT Russia without Russian officials, are not relevant.
 3. Forum, exhibition, conference, fair or similar announcements are relevant only if there is a reason
@@ -907,8 +913,10 @@ id and set change_type:
   "date_changed"       - the alert had an exact date and this item clearly gives a DIFFERENT date;
   "postponed"          - the visit is postponed (with or without a new date);
   "cancelled"          - the visit is cancelled;
-  "participants_added" - the item NAMES participants who were not known in the alert (only the new
-                         names go into new_info);
+  "participants_added" - the item NAMES new OFFICIALS taking part who are not in the alert's
+                         participants (only the new officials, name + position, go into new_info).
+                         Family members (e.g. a spouse), staff and non-officials are NOT news: "none".
+                         Also "none" if the same person was already named in the alert.
   "none"               - anything else.
 If several items in this batch describe the same visit, return it ONCE (most informative item).
 
@@ -918,8 +926,14 @@ Items marked "ANALYST CHECK" were sent by the analyst for a manual check: ALWAYS
 FIELDS (write everything IN RUSSIAN, standard Russian spelling):
 - title_ru: the headline in Russian (copy if already Russian); short_ru: max 8 words, e.g. "визит главы
   МИД Вьетнама в Москву"; summary: one or two sentences.
-- participants_ru / participants_foreign: the people who take part (name + position if given); ""
-  if none. announced_by: who announced it, if that person is not a participant.
+- participants_ru / participants_foreign: the officials who take part (name + position if given); ""
+  if none.
+- primary_source: the ORGANIZATION that originally announced the visit - not the media outlet that
+  repeats it and not a person's name. If a person announced it, give the organization they belong to:
+  Ушаков or Песков -> "Администрация Президента РФ"; Захарова or Лавров -> "МИД России";
+  a Duma deputy -> "Государственная Дума"; a foreign minister -> that country's foreign ministry, etc.
+  If the article cites "according to the State Duma" -> "Государственная Дума". Only if the article
+  names no original source, give the outlet itself (e.g. "Известия").
 - countries: list of the other countries (without Russia), e.g. ["Китай"].
 - direction: "outbound" (Russian official(s) go abroad) or "inbound" (foreign official(s) come to Russia).
 - location: where the visit takes place; "" if not stated.
@@ -948,7 +962,7 @@ Return ONLY relevant items (plus every ANALYST CHECK item), as ONLY JSON:
   "status": "announced", "tense": "future" | "present" | "past", "article_date": "",
   "russia_participates": true | false, "event_type": "", "officials_expected": true | false,
   "evidence_original": "", "evidence_ru": "",
-  "participants_ru": "", "participants_foreign": "", "announced_by": "",
+  "participants_ru": "", "participants_foreign": "", "primary_source": "",
   "countries": [""], "direction": "outbound" | "inbound", "location": "",
   "date_text": "", "date_start": DATEREF, "date_end": DATEREF or null}
 ]}
@@ -1454,7 +1468,10 @@ def alert_message_from_row(row):
     when = row["date_label"] or row["event_date"] or "не указано"
     if row["date_text"]:
         when += f" (в тексте: «{row['date_text']}»)"
-    lines += [f"📅 <b>Когда:</b> {e(when)}", "",
+    lines += [f"📅 <b>Когда:</b> {e(when)}"]
+    if row["primary_source"]:
+        lines.append(f"🏛 <b>Источник:</b> {e(row['primary_source'])}")
+    lines += ["",
               f"🔗 {link(row['url'], (row['title_ru'] or row['summary'] or row['url'])[:200])}"
               + (f" — {e(row['source'])}" if row["source"] else "")]
     return "\n".join(lines)
@@ -1523,8 +1540,8 @@ def alert_message(r, it, w):
         f"📍 <b>Где:</b> {e(r.get('location') or 'не указано')}",
         f"📅 <b>Когда:</b> {e(when)}",
     ]
-    if r.get("announced_by"):
-        lines.append(f"🗣 <b>Сообщил:</b> {e(r['announced_by'])}")
+    if r.get("primary_source"):
+        lines.append(f"🏛 <b>Источник:</b> {e(r['primary_source'])}")
     lines += ["", f"🔗 {link(it['url'], (r.get('title_ru') or it['title'])[:200])} — {e(it['source'])}"]
     return "\n".join(lines)
 
@@ -1547,8 +1564,8 @@ def create_alert(r, it, w):
          w["precision"], w["label"], w["text"], "active", r.get("title_ru") or it["title"],
          r.get("short_ru") or "", it["source"], ""))
     aid = cur.lastrowid
-    db.execute("UPDATE alerts SET participants_ru=?, participants_foreign=? WHERE id=?",
-               (r.get("participants_ru", ""), r.get("participants_foreign", ""), aid))
+    db.execute("UPDATE alerts SET participants_ru=?, participants_foreign=?, primary_source=? WHERE id=?",
+               (r.get("participants_ru", ""), r.get("participants_foreign", ""), r.get("primary_source", ""), aid))
     db.commit()
     mid = send(alert_message(r, it, w), markup=fb_markup(aid) if FEEDBACK_ON else None)
     db.execute("UPDATE alerts SET msg_id=? WHERE id=?", (mid, aid))
@@ -1561,6 +1578,37 @@ def old_precision(row):
     # alerts saved by older versions of this script
     ev = (row["event_date"] or "").strip().lower()
     return "none" if ev in ("", "не указано", "not stated", "не проверено") else "day"
+
+
+OFFICIAL_TITLE_RE = re.compile(
+    r"министр|замминистр|заместител|председател|глав[аые]|посол|послом|секретар|президент|премьер|"
+    r"вице-|депутат|сенатор|губернатор|руководител|директор|помощник|советник|спецпредставител|"
+    r"спецпосланник|пресс-секретар|мэр|спикер|делегаци|minister|ambassador|president|secretary|envoy",
+    re.IGNORECASE)
+NOT_OFFICIAL_RE = re.compile(
+    r"супруг|жена|муж\b|дочь|сын\b|ансамбл|оркестр|театр|артист|певец|певиц|музыкант|хор\b|труппа|"
+    r"гастрол|спортсмен|сборн|команда|школьник|студент|журналист|блогер|spouse|wife|husband|"
+    r"ensemble|orchestra|singer|musician|band\b|athlete", re.IGNORECASE)
+
+
+def new_officials(row, new_info):
+    """New participants worth a message: officials (with a position), not family or artists, and not
+    people already named in the alert or in an earlier update."""
+    if not new_info or NOT_OFFICIAL_RE.search(new_info) or not OFFICIAL_TITLE_RE.search(new_info):
+        return False
+    known = name_keys(" ".join(str(row[k] or "") for k in
+                               ("participants_ru", "participants_foreign", "officials", "summary", "updates")))
+    return bool(person_keys(new_info) - known)
+
+
+def person_keys(text):
+    """Keys of PEOPLE's names only ('Сергей Лавров' -> 'лавро'), so that place names such as
+    'Майами' in a re-worded sentence are not mistaken for new participants."""
+    keys = set()
+    for a, b in re.findall(r"([А-ЯЁ][а-яё]+)\s+(?=([А-ЯЁ][а-яё]{2,}))", text or ""):
+        if b.lower() not in NAME_STOP and a.lower() not in NAME_STOP and not GENERIC_WORDS.match(b):
+            keys.add(b.lower()[:5])
+    return keys
 
 
 def handle_update(row, r, it, w):
@@ -1594,6 +1642,18 @@ def handle_update(row, r, it, w):
         return
     if kind == "cancelled" and row["status"] == "cancelled":
         return  # already reported
+    if kind == "participants" and not new_officials(row, r.get("new_info")):
+        return  # spouse/staff/non-official, or the same people already known
+    # The same update is sent only once, however many outlets repeat it (e.g. 30 articles saying
+    # "Lavrov will head the delegation"): remember a fingerprint of every update sent for this alert.
+    fp = {"confirmed": f"date:{w['start']}:{w['end']}", "changed": f"date:{w['start']}:{w['end']}",
+          "postponed": f"postponed:{w['start'] if new_day else ''}", "cancelled": "cancelled",
+          "participants": "people:" + ",".join(sorted(name_keys(r.get("new_info"))))}[kind]
+    sent_fps = set(json.loads(row["sent_updates"] or "[]"))
+    if fp in sent_fps:
+        return
+    db.execute("UPDATE alerts SET sent_updates=? WHERE id=?", (json.dumps(sorted(sent_fps | {fp})), row["id"]))
+    db.commit()
 
     new_label = f"<b>{e(w['label'])}</b>" + (f" (в тексте: «{e(w['text'])}»)" if w.get("text") else "")
     old_l = e(old_label)
@@ -1810,13 +1870,14 @@ def build_digest(today):
     """One message with every event still expected (today's ongoing events included, past ones left out)."""
     t = today.isoformat()
     rows = db.execute(
-        "SELECT * FROM alerts WHERE status IN ('active','postponed') AND date_start IS NOT NULL "
+        "SELECT * FROM alerts WHERE status IN ('active','postponed') AND COALESCE(hidden,0)=0 AND date_start IS NOT NULL "
         "AND COALESCE(date_end, date_start) >= ? ORDER BY date_start, id", (t,)).fetchall()
     dated = [r for r in rows if r["date_precision"] == "day" and r["status"] == "active"]
     vague = [r for r in rows if r["date_precision"] in ("week", "month") or r["status"] == "postponed"]
     # announced without any date in the last 3 weeks and not reported as over
     vague += db.execute(
-        "SELECT * FROM alerts WHERE status IN ('active','postponed') AND COALESCE(date_precision,'none')='none' "
+        "SELECT * FROM alerts WHERE status IN ('active','postponed') AND COALESCE(hidden,0)=0 "
+        "AND COALESCE(date_precision,'none')='none' "
         "AND date_start IS NULL AND ts > ? ORDER BY ts DESC", (time.time() - 21 * 86400,)).fetchall()
 
     lines = [f"📋 <b>Ожидаемые визиты и встречи</b> (на {today.day} {MON_GEN[today.month - 1]} {today.year})"]
@@ -2052,6 +2113,10 @@ def reject_reason(r, it, w):
     if r.get("russia_participates") is False or not filled(r.get("participants_ru")) \
             or NOT_PARTICIPANT_RE.search(r.get("participants_ru") or ""):
         return "rule 2: no Russian participation"
+    # Rule 1: OFFICIALS only (not artists, ensembles, athletes, family members...)
+    p_ru = r.get("participants_ru") or ""
+    if NOT_OFFICIAL_RE.search(p_ru) and not OFFICIAL_TITLE_RE.search(p_ru):
+        return "rule 1: participants are not officials"
     # Rule 1: a visit by Russian officials abroad, or by foreign officials to Russia
     if r.get("direction") not in ("outbound", "inbound") or not country_list(r.get("countries")):
         return "rule 1: not a visit abroad / to Russia"
@@ -2073,8 +2138,20 @@ def reject_reason(r, it, w):
     return ""
 
 
+def reset_digest_once():
+    """Analyst's request (Dec 2026): start the list of announced events from scratch. Old alerts stay
+    in the database only so that their repeats are still recognised as duplicates."""
+    if meta_get("digest_reset_v1"):
+        return
+    n = db.execute("UPDATE alerts SET hidden=1").rowcount
+    db.commit()
+    meta_set("digest_reset_v1", "1")
+    print(f"[digest] list of announced events reset ({n} old alerts hidden)")
+
+
 def run_once():
     global WINDOW_HOURS
+    reset_digest_once()
     first_run = meta_get("initialized") is None
     run_started = time.time()
     last_ok = float(meta_get("last_run_ts") or 0)
